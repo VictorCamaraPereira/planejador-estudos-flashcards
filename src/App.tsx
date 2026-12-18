@@ -8,32 +8,42 @@ import {
 } from './lib/estudos';
 import type { Plano } from './lib/estudos';
 import {
-  chaveDadosDoUsuario, sairDaConta, usuarioDaSessao, type UsuarioPublico,
+  agendarSalvarDados, buscarDados, coletarDadosLegados, flushSalvarDados,
+  sairDaConta, usuarioDaSessao, type UsuarioPublico,
 } from './lib/auth';
 import TelaAuth from './TelaAuth';
 
-// Base da chave de dados; o que vale é chaveDadosDoUsuario(CHAVE_BASE, id):
-// cada estudante tem os próprios baralhos/cartões, isolados dos outros.
-const CHAVE_BASE = 'caderno-revisao-v1';
+// Chaves legadas (pré-banco) só pra migrar os dados deste aparelho
+// pro banco na primeira entrada; depois, baralhos/cartões moram no
+// servidor, isolados por conta e sincronizados entre aparelhos.
+const CHAVE_BASE_LEGADA = 'caderno-revisao-v1';
+const CHAVE_USUARIOS_LEGADA = 'caderno-revisao:usuarios:v1';
+const CHAVE_SESSAO_LEGADA = 'caderno-revisao:sessao:v1';
 const HOJE = hojeISO();
 
 type Aba = 'hoje' | 'baralhos' | 'plano';
 
-function carregarDoUsuario(usuarioId: string): Plano {
+function planoDe(bruto: string | null): Plano | null {
+  if (!bruto) return null;
   try {
-    const bruto = localStorage.getItem(chaveDadosDoUsuario(CHAVE_BASE, usuarioId));
-    if (bruto) {
-      const resultado = importarJSON(bruto);
-      if (resultado.ok) return resultado.valor;
-    }
+    const resultado = importarJSON(bruto);
+    return resultado.ok ? resultado.valor : null;
   } catch {
-    // cai no exemplo
+    return null;
   }
-  return planoExemplo(HOJE);
 }
 
 export default function App() {
-  const [usuario, setUsuario] = useState<UsuarioPublico | null>(() => usuarioDaSessao(localStorage));
+  const [usuario, setUsuario] = useState<UsuarioPublico | null>(null);
+  const [verificandoSessao, setVerificandoSessao] = useState(true);
+
+  // Sessão salva? Confere o token (hash) antes de abrir o caderno.
+  useEffect(() => {
+    usuarioDaSessao()
+      .then((u) => { if (u) setUsuario(u); })
+      .catch(() => { /* sem sessão válida: fica na capa */ })
+      .finally(() => setVerificandoSessao(false));
+  }, []);
   // De quem é o plano na tela — impede salvar o caderno de um estudante
   // por cima da chave do outro na troca de login.
   const [carregadoPara, setCarregadoPara] = useState<string | null>(null);
@@ -55,26 +65,42 @@ export default function App() {
   const [tags, setTags] = useState('');
   const [busca, setBusca] = useState('');
 
-  // Ao entrar (ou trocar de conta), abre SÓ o caderno daquela conta;
-  // conta nova começa com os baralhos de exemplo.
+  // Ao entrar (ou trocar de conta), abre SÓ o caderno daquela conta
+  // (do banco); conta nova começa com os baralhos de exemplo, e dados
+  // legados deste aparelho sobem pro banco na primeira entrada.
   useEffect(() => {
     if (!usuario) return;
-    setPlano(carregarDoUsuario(usuario.id));
-    setFila(null);
-    setCarregadoPara(usuario.id);
+    let cancelado = false;
+    (async () => {
+      const legado = coletarDadosLegados(
+        localStorage, CHAVE_USUARIOS_LEGADA, CHAVE_SESSAO_LEGADA,
+        CHAVE_BASE_LEGADA, usuario.email,
+      );
+      let salvo: Plano | null = null;
+      try {
+        const remoto = await buscarDados<unknown>();
+        salvo = remoto ? planoDe(JSON.stringify(remoto)) : null;
+        if (!salvo) salvo = planoDe(legado);
+      } catch {
+        salvo = planoDe(legado);
+      }
+      if (cancelado) return;
+      setPlano(salvo ?? planoExemplo(HOJE));
+      setFila(null);
+      setCarregadoPara(usuario.id);
+    })();
+    return () => { cancelado = true; };
   }, [usuario]);
 
+  // Toda mudança salva no banco (debounce) — sincroniza entre aparelhos.
   useEffect(() => {
     if (!usuario || carregadoPara !== usuario.id) return;
-    try {
-      localStorage.setItem(chaveDadosDoUsuario(CHAVE_BASE, usuario.id), exportarJSON(plano));
-    } catch {
-      // storage indisponível: continua em memória
-    }
+    agendarSalvarDados(JSON.parse(exportarJSON(plano)) as unknown);
   }, [plano, usuario, carregadoPara]);
 
-  function sair() {
-    sairDaConta(localStorage);
+  async function sair() {
+    try { await flushSalvarDados(); } catch { /* sai mesmo assim */ }
+    await sairDaConta();
     setUsuario(null);
     setCarregadoPara(null);
     setFila(null);
@@ -186,6 +212,9 @@ export default function App() {
   const nomeBaralho = (id: string) => plano.baralhos.find((b) => b.id === id)?.nome ?? '?';
   const corBaralho = (id: string) => plano.baralhos.find((b) => b.id === id)?.cor ?? '#eee';
 
+  if (!usuario && verificandoSessao) {
+    return <div className="caderno"><div className="folha"><p>Abrindo teu caderno…</p></div></div>;
+  }
   if (!usuario) return <TelaAuth onAutenticado={setUsuario} />;
 
   return (
@@ -206,7 +235,7 @@ export default function App() {
           <p className="dono-caderno">
             <span className="adesivo novo">caderno de {usuario.nome}</span>
             <span className="dono-email">{usuario.email}</span>
-            <button type="button" className="botao-sair" onClick={sair}>Sair</button>
+            <button type="button" className="botao-sair" onClick={() => void sair()}>Sair</button>
           </p>
           <div className="resumo">
             <div><strong>{filaHoje.length}</strong><span>na fila de hoje</span></div>
@@ -462,7 +491,7 @@ export default function App() {
         )}
 
         <footer>
-          <p>Dados só neste navegador (localStorage), isolados por conta. Backup é vida:</p>
+          <p>Dados guardados na tua conta no servidor, sincronizados entre aparelhos. Backup continua sendo vida:</p>
           <div className="acoes centro">
             <button onClick={exportar}>Exportar backup JSON</button>
             <label className="botao-arquivo">

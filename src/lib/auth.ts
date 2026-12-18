@@ -1,17 +1,83 @@
-// Conta local do Caderno de Revisão (flashcards): criar conta + login SEM backend e sem serviço
-// externo. As contas ficam no armazenamento do próprio navegador
-// (localStorage), então isto isola os dados entre contas NESTE aparelho —
-// não é autenticação de servidor (ver limitações no README).
-//
-// Segurança do que dá pra fazer localmente:
-// - senha NUNCA em texto puro: PBKDF2-HMAC-SHA256 (WebCrypto) com salt
-//   aleatório de 16 bytes por conta e 120 mil iterações;
-// - comparação do hash em tempo constante;
-// - sessão com token aleatório de 32 bytes e expiração (7 dias);
-// - erro de login genérico (não revela se o e-mail existe).
-//
-// Tudo aqui é testável sem navegador: as funções recebem um
-// "Armazenamento" (a mesma cara do localStorage) por parâmetro.
+// Conta + login do Caderno de Revisão (flashcards) — agora no servidor (banco em Blob
+// privado), sincronizando entre aparelhos.
+// Cliente da API do banco (Blob privado no servidor — ver api/banco.ts
+// ou lib/banco.ts). Conta, sessão e dados por conta moram no servidor
+// e sincronizam entre aparelhos; o navegador só guarda o cookie
+// HttpOnly da sessão (nem o JS lê) e, no máximo, preferência/rascunho
+// no localStorage.
+
+export interface RespostaApi<T> {
+  ok: boolean;
+  status: number;
+  corpo: T & { erros?: string[] };
+}
+
+export async function chamarApi<T>(
+  rota: string,
+  metodo: string,
+  corpo?: unknown,
+): Promise<RespostaApi<T>> {
+  const resposta = await fetch(`/api/${rota}`, {
+    method: metodo,
+    credentials: "same-origin",
+    headers: corpo === undefined ? undefined : { "Content-Type": "application/json" },
+    body: corpo === undefined ? undefined : JSON.stringify(corpo),
+  });
+  let dados: T & { erros?: string[] };
+  try {
+    dados = (await resposta.json()) as T & { erros?: string[] };
+  } catch {
+    dados = { erros: ["Resposta estranha do servidor. Tenta de novo, mano."] } as T & { erros?: string[] };
+  }
+  return { ok: resposta.ok, status: resposta.status, corpo: dados };
+}
+
+const ERRO_REDE = "Sem conexão com o servidor. Confere a internet e tenta de novo, mano.";
+
+/** Dados da conta logada no banco (null = conta nova, ainda sem dados). */
+export async function buscarDados<T>(): Promise<T | null> {
+  const { ok, corpo } = await chamarApi<{ dados: T | null }>("dados", "GET");
+  if (!ok) throw new Error(corpo.erros?.[0] ?? ERRO_REDE);
+  return corpo.dados;
+}
+
+/** Grava os dados da conta logada no banco (sincroniza entre aparelhos). */
+export async function salvarDadosRemotos(dados: unknown): Promise<void> {
+  const { ok, corpo } = await chamarApi<{ ok: boolean }>("dados", "PUT", { dados });
+  if (!ok) throw new Error(corpo.erros?.[0] ?? ERRO_REDE);
+}
+
+// Salvamento com debounce: digitar/mexer não vira uma gravação por
+// tecla; flushSalvarDados() garante o envio antes de sair da conta.
+let timerSalvar: ReturnType<typeof setTimeout> | null = null;
+let dadosPendentes: unknown;
+let temPendente = false;
+let ultimoErroSalvar: Error | null = null;
+
+export function agendarSalvarDados(dados: unknown): void {
+  dadosPendentes = dados;
+  temPendente = true;
+  if (timerSalvar) clearTimeout(timerSalvar);
+  timerSalvar = setTimeout(() => { void flushSalvarDados().catch(() => {}); }, 600);
+}
+
+export async function flushSalvarDados(): Promise<void> {
+  if (timerSalvar) { clearTimeout(timerSalvar); timerSalvar = null; }
+  if (!temPendente) {
+    if (ultimoErroSalvar) { const e = ultimoErroSalvar; ultimoErroSalvar = null; throw e; }
+    return;
+  }
+  const dados = dadosPendentes;
+  temPendente = false;
+  dadosPendentes = undefined;
+  try {
+    await salvarDadosRemotos(dados);
+    ultimoErroSalvar = null;
+  } catch (e) {
+    ultimoErroSalvar = e instanceof Error ? e : new Error(ERRO_REDE);
+    throw ultimoErroSalvar;
+  }
+}
 
 export interface Armazenamento {
   getItem(chave: string): string | null;
@@ -25,32 +91,13 @@ export interface UsuarioPublico {
   email: string;
 }
 
-interface UsuarioSalvo extends UsuarioPublico {
-  salt: string; // base64
-  hash: string; // base64 do PBKDF2 — nunca a senha
-  iteracoes: number;
-  criadoEm: string;
-}
-
-interface SessaoSalva {
-  token: string;
-  usuarioId: string;
-  expiraEm: string; // ISO
-}
-
 export type ResultadoAuth =
   | { ok: true; usuario: UsuarioPublico }
   | { ok: false; erros: string[] };
 
-const PREFIXO = 'caderno-revisao';
-const CHAVE_USUARIOS = `${PREFIXO}:usuarios:v1`;
-const CHAVE_SESSAO = `${PREFIXO}:sessao:v1`;
-
-export const ITERACOES_PBKDF2 = 120_000;
-export const DURACAO_SESSAO_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
 export const SENHA_MINIMA = 6;
 
-/** Chave onde os dados de UM usuário ficam — é isto que isola as contas. */
+/** Chave legada (pré-banco) onde os dados de um usuário ficavam neste aparelho. */
 export function chaveDadosDoUsuario(chaveBase: string, usuarioId: string): string {
   return `${chaveBase}:u:${usuarioId}`;
 }
@@ -66,192 +113,98 @@ export function validarCadastro(dados: {
   confirmacao: string;
 }): string[] {
   const erros: string[] = [];
-  if (dados.nome.trim().length < 2) erros.push('Escreve seu nome (pelo menos 2 letras).');
+  if (dados.nome.trim().length < 2 || dados.nome.trim().length > 80) erros.push("Escreve seu nome (2 a 80 letras).");
   const email = normalizarEmail(dados.email);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) erros.push('Esse e-mail não parece válido.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) erros.push("Esse e-mail não parece válido.");
+  if (dados.senha.length > 128) erros.push("Senha longa demais (máx. 128 caracteres).");
   if (dados.senha.length < SENHA_MINIMA) {
     erros.push(`A senha precisa de pelo menos ${SENHA_MINIMA} caracteres.`);
   }
-  if (dados.senha !== dados.confirmacao) erros.push('A confirmação não bate com a senha.');
+  if (dados.senha !== dados.confirmacao) erros.push("A confirmação não bate com a senha.");
   return erros;
 }
 
-// --- base64 / aleatoriedade / hash (WebCrypto, navegador e Node) ---
-
-function paraBase64(bytes: Uint8Array): string {
-  let binario = '';
-  for (const b of bytes) binario += String.fromCharCode(b);
-  return btoa(binario);
-}
-
-function deBase64(texto: string): Uint8Array {
-  const binario = atob(texto);
-  const bytes = new Uint8Array(binario.length);
-  for (let i = 0; i < binario.length; i++) bytes[i] = binario.charCodeAt(i);
-  return bytes;
-}
-
-function bytesAleatorios(quantidade: number): Uint8Array {
-  const bytes = new Uint8Array(quantidade);
-  crypto.getRandomValues(bytes);
-  return bytes;
-}
-
-function novoId(): string {
-  return typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : paraBase64(bytesAleatorios(16)).replace(/[^a-zA-Z0-9]/g, '');
-}
-
-/** PBKDF2-HMAC-SHA256 da senha com o salt dado. Retorna base64. */
-export async function derivarHash(
-  senha: string,
-  saltBase64: string,
-  iteracoes: number = ITERACOES_PBKDF2,
-): Promise<string> {
-  const material = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(senha),
-    'PBKDF2',
-    false,
-    ['deriveBits'],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      hash: 'SHA-256',
-      salt: deBase64(saltBase64) as BufferSource,
-      iterations: iteracoes,
-    },
-    material,
-    256,
-  );
-  return paraBase64(new Uint8Array(bits));
-}
-
-function iguaisEmTempoConstante(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diferenca = 0;
-  for (let i = 0; i < a.length; i++) diferenca |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diferenca === 0;
-}
-
-// --- persistência das contas e da sessão ---
-
-function lerUsuarios(storage: Armazenamento): UsuarioSalvo[] {
-  try {
-    const bruto = storage.getItem(CHAVE_USUARIOS);
-    if (!bruto) return [];
-    const parsed: unknown = JSON.parse(bruto);
-    return Array.isArray(parsed) ? (parsed as UsuarioSalvo[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function salvarUsuarios(storage: Armazenamento, usuarios: UsuarioSalvo[]): void {
-  storage.setItem(CHAVE_USUARIOS, JSON.stringify(usuarios));
-}
-
-function abrirSessao(storage: Armazenamento, usuarioId: string, agora: Date): void {
-  const sessao: SessaoSalva = {
-    token: paraBase64(bytesAleatorios(32)),
-    usuarioId,
-    expiraEm: new Date(agora.getTime() + DURACAO_SESSAO_MS).toISOString(),
-  };
-  storage.setItem(CHAVE_SESSAO, JSON.stringify(sessao));
-}
-
-function publico(u: UsuarioSalvo): UsuarioPublico {
-  return { id: u.id, nome: u.nome, email: u.email };
-}
-
-/** Já existe alguma conta neste aparelho? (pra tela abrir no modo certo) */
-export function temContas(storage: Armazenamento): boolean {
-  return lerUsuarios(storage).length > 0;
-}
-
-/**
- * Cria a conta (senha só como hash com salt) e já entra logado.
- * E-mail repetido (sem diferenciar maiúsculas) é recusado.
- */
-export async function cadastrarConta(
-  storage: Armazenamento,
-  dados: { nome: string; email: string; senha: string; confirmacao: string },
-  agora: Date = new Date(),
-): Promise<ResultadoAuth> {
+/** Cria a conta no servidor e já entra logado (cookie HttpOnly). */
+export async function cadastrarConta(dados: {
+  nome: string;
+  email: string;
+  senha: string;
+  confirmacao: string;
+}): Promise<ResultadoAuth> {
   const erros = validarCadastro(dados);
   if (erros.length > 0) return { ok: false, erros };
-
-  const email = normalizarEmail(dados.email);
-  const usuarios = lerUsuarios(storage);
-  if (usuarios.some((u) => u.email === email)) {
-    return { ok: false, erros: ['Já existe uma conta com esse e-mail. Tenta entrar.'] };
-  }
-
-  const salt = paraBase64(bytesAleatorios(16));
-  const novo: UsuarioSalvo = {
-    id: novoId(),
-    nome: dados.nome.trim(),
-    email,
-    salt,
-    hash: await derivarHash(dados.senha, salt),
-    iteracoes: ITERACOES_PBKDF2,
-    criadoEm: agora.toISOString(),
-  };
-  salvarUsuarios(storage, [...usuarios, novo]);
-  abrirSessao(storage, novo.id, agora);
-  return { ok: true, usuario: publico(novo) };
-}
-
-/** Login: confere o hash e abre sessão com token novo. Erro sempre genérico. */
-export async function entrarNaConta(
-  storage: Armazenamento,
-  emailBruto: string,
-  senha: string,
-  agora: Date = new Date(),
-): Promise<ResultadoAuth> {
-  const email = normalizarEmail(emailBruto);
-  const usuario = lerUsuarios(storage).find((u) => u.email === email);
-  if (!usuario) {
-    // Deriva um hash mesmo assim pra não vazar pelo tempo de resposta
-    // que esse e-mail não existe.
-    await derivarHash(senha, paraBase64(new Uint8Array(16)));
-    return { ok: false, erros: ['E-mail ou senha não conferem.'] };
-  }
-  const hash = await derivarHash(senha, usuario.salt, usuario.iteracoes);
-  if (!iguaisEmTempoConstante(hash, usuario.hash)) {
-    return { ok: false, erros: ['E-mail ou senha não conferem.'] };
-  }
-  abrirSessao(storage, usuario.id, agora);
-  return { ok: true, usuario: publico(usuario) };
-}
-
-/** Usuário da sessão vigente, ou null (sem sessão / expirada / conta sumiu). */
-export function usuarioDaSessao(
-  storage: Armazenamento,
-  agora: Date = new Date(),
-): UsuarioPublico | null {
   try {
-    const bruto = storage.getItem(CHAVE_SESSAO);
-    if (!bruto) return null;
-    const sessao = JSON.parse(bruto) as SessaoSalva;
-    if (!sessao.token || new Date(sessao.expiraEm).getTime() <= agora.getTime()) {
-      storage.removeItem(CHAVE_SESSAO);
-      return null;
-    }
-    const usuario = lerUsuarios(storage).find((u) => u.id === sessao.usuarioId);
-    if (!usuario) {
-      storage.removeItem(CHAVE_SESSAO);
-      return null;
-    }
-    return publico(usuario);
+    const { ok, corpo } = await chamarApi<{ usuario: UsuarioPublico }>("auth/cadastro", "POST", {
+      nome: dados.nome.trim(),
+      email: normalizarEmail(dados.email),
+      senha: dados.senha,
+    });
+    if (!ok) return { ok: false, erros: corpo.erros ?? ["Não deu pra criar a conta."] };
+    return { ok: true, usuario: corpo.usuario };
+  } catch {
+    return { ok: false, erros: ["Sem conexão com o servidor. Confere a internet e tenta de novo, mano."] };
+  }
+}
+
+/** Login no servidor. Erro sempre genérico (não revela se o e-mail existe). */
+export async function entrarNaConta(emailBruto: string, senha: string): Promise<ResultadoAuth> {
+  try {
+    const { ok, corpo } = await chamarApi<{ usuario: UsuarioPublico }>("auth/login", "POST", {
+      email: normalizarEmail(emailBruto),
+      senha,
+    });
+    if (!ok) return { ok: false, erros: corpo.erros ?? ["E-mail ou senha não conferem."] };
+    return { ok: true, usuario: corpo.usuario };
+  } catch {
+    return { ok: false, erros: ["Sem conexão com o servidor. Confere a internet e tenta de novo, mano."] };
+  }
+}
+
+/** Usuário da sessão vigente (cookie conferido no servidor), ou null. */
+export async function usuarioDaSessao(): Promise<UsuarioPublico | null> {
+  try {
+    const { ok, corpo } = await chamarApi<{ usuario: UsuarioPublico | null }>("auth/eu", "GET");
+    return ok ? corpo.usuario : null;
   } catch {
     return null;
   }
 }
 
-/** Encerra a sessão (os dados da conta continuam guardados pra próxima). */
-export function sairDaConta(storage: Armazenamento): void {
-  storage.removeItem(CHAVE_SESSAO);
+/** Encerra a sessão no servidor (os dados da conta continuam no banco). */
+export async function sairDaConta(): Promise<void> {
+  try { await chamarApi("auth/sair", "POST", {}); } catch { /* sessão expira sozinha */ }
+}
+
+/**
+ * Migração do aparelho: acha os dados legados (localStorage, pré-banco)
+ * da conta com este e-mail, pra subir pro banco na primeira entrada.
+ * Devolve o JSON bruto e apaga as chaves legadas de conta/sessão/dados.
+ */
+export function coletarDadosLegados(
+  storage: Armazenamento,
+  chaveUsuarios: string,
+  chaveSessao: string,
+  chaveBaseDados: string,
+  email: string,
+): string | null {
+  try {
+    const bruto = storage.getItem(chaveUsuarios);
+    const usuarios = bruto ? (JSON.parse(bruto) as unknown) : [];
+    let dados: string | null = null;
+    if (Array.isArray(usuarios)) {
+      for (const u of usuarios as { id?: unknown; email?: unknown }[]) {
+        if (typeof u?.id !== "string") continue;
+        const chave = chaveDadosDoUsuario(chaveBaseDados, u.id);
+        if (typeof u.email === "string" && normalizarEmail(u.email) === normalizarEmail(email)) {
+          dados = storage.getItem(chave);
+        }
+        storage.removeItem(chave);
+      }
+    }
+    storage.removeItem(chaveUsuarios);
+    storage.removeItem(chaveSessao);
+    return dados;
+  } catch {
+    return null;
+  }
 }

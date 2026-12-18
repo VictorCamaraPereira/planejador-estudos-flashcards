@@ -294,3 +294,24 @@ describe('plano de exemplo', () => {
     expect(sequenciaDias(ex.revisoes, HOJE)).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('importação estrita (backup corrompido não quebra a tela)', () => {
+  it('rejeita tags como string, vencimento lixo e meta negativa', () => {
+    const base = JSON.parse(exportarJSON(planoExemplo(HOJE)));
+    const tagsLixo = structuredClone(base); tagsLixo.cartoes[0].tags = 'web';
+    expect(importarJSON(JSON.stringify(tagsLixo)).ok).toBe(false);
+    const dataLixo = structuredClone(base); dataLixo.cartoes[0].vencimento = '2026-02-31';
+    expect(importarJSON(JSON.stringify(dataLixo)).ok).toBe(false);
+    const metaLixo = structuredClone(base); metaLixo.metaDiaria = -5;
+    expect(importarJSON(JSON.stringify(metaLixo)).ok).toBe(false);
+    const notaLixo = structuredClone(base);
+    notaLixo.revisoes = [{ id: 'r1', cartaoId: base.cartoes[0].id, em: HOJE, nota: 99, intervaloResultante: 1 }];
+    expect(importarJSON(JSON.stringify(notaLixo)).ok).toBe(false);
+    const revisaoOrfa = structuredClone(base);
+    revisaoOrfa.revisoes = [{ id: 'r1', cartaoId: 'fantasma', em: HOJE, nota: 4, intervaloResultante: 1 }];
+    expect(importarJSON(JSON.stringify(revisaoOrfa)).ok).toBe(false);
+  });
+  it('criarBaralho com índice negativo ainda tem cor', () => {
+    expect(criarBaralho('Matéria', -1).cor).toBeTruthy();
+  });
+});

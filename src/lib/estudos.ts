@@ -155,7 +155,7 @@ export function criarBaralho(nome: string, indiceCor = 0): Baralho {
   return {
     id: novoId(),
     nome: nome.trim(),
-    cor: CORES_ADESIVO[indiceCor % CORES_ADESIVO.length],
+    cor: CORES_ADESIVO[((indiceCor % CORES_ADESIVO.length) + CORES_ADESIVO.length) % CORES_ADESIVO.length],
     criadoEm: new Date().toISOString(),
   };
 }
@@ -372,18 +372,52 @@ export function importarJSON(texto: string): Resultado<Plano> {
   if (!Array.isArray(obj.baralhos) || !Array.isArray(obj.cartoes) || !Array.isArray(obj.revisoes)) {
     return { ok: false, erro: 'Backup sem baralhos/cartões/revisões.' };
   }
+  // Validação estrita: backup editado/corrompido não pode entrar e quebrar
+  // a tela depois (ex.: tags como string derrubava a busca com TypeError).
+  const dataReal = (iso: unknown): iso is string => {
+    if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+    const [ano, mes, dia] = iso.split('-').map(Number);
+    const d = new Date(Date.UTC(ano, mes - 1, dia));
+    return d.getUTCFullYear() === ano && d.getUTCMonth() === mes - 1 && d.getUTCDate() === dia;
+  };
+  const inteiroNaoNegativo = (n: unknown): n is number =>
+    typeof n === 'number' && Number.isInteger(n) && n >= 0;
   const idsBaralhos = new Set<string>();
   for (const b of obj.baralhos) {
-    if (!b?.id || !b.nome?.trim()) return { ok: false, erro: 'Baralho inválido no backup.' };
+    if (!b || typeof b.id !== 'string' || !b.id || idsBaralhos.has(b.id)
+      || typeof b.nome !== 'string' || !b.nome.trim()
+      || typeof b.cor !== 'string' || typeof b.criadoEm !== 'string') {
+      return { ok: false, erro: 'Baralho inválido no backup.' };
+    }
     idsBaralhos.add(b.id);
   }
+  const idsCartoes = new Set<string>();
   for (const c of obj.cartoes) {
-    if (!c?.id || !idsBaralhos.has(c.baralhoId) || validarCartao(c.frente ?? '', c.verso ?? '')) {
+    if (!c || typeof c.id !== 'string' || !c.id || idsCartoes.has(c.id)
+      || !idsBaralhos.has(c.baralhoId)
+      || typeof c.frente !== 'string' || typeof c.verso !== 'string'
+      || validarCartao(c.frente, c.verso)
+      || !Array.isArray(c.tags) || !c.tags.every((t) => typeof t === 'string')
+      || !inteiroNaoNegativo(c.repeticoes) || !inteiroNaoNegativo(c.intervaloDias)
+      || !inteiroNaoNegativo(c.totalRevisoes) || !inteiroNaoNegativo(c.totalErros)
+      || !dataReal(c.vencimento) || typeof c.criadoEm !== 'string') {
       return { ok: false, erro: 'Cartão inválido no backup.' };
     }
-    if (typeof c.facilidade !== 'number' || c.facilidade < EF_MINIMO) {
+    if (typeof c.facilidade !== 'number' || !Number.isFinite(c.facilidade) || c.facilidade < EF_MINIMO) {
       return { ok: false, erro: 'Cartão com fator de facilidade inválido no backup.' };
     }
+    idsCartoes.add(c.id);
+  }
+  for (const r of obj.revisoes) {
+    if (!r || typeof r.id !== 'string' || !idsCartoes.has(r.cartaoId)
+      || !dataReal(r.em) || !Number.isInteger(r.nota) || r.nota < 0 || r.nota > 5
+      || !inteiroNaoNegativo(r.intervaloResultante)) {
+      return { ok: false, erro: 'Revisão inválida no backup.' };
+    }
+  }
+  if ((obj.metaDiaria !== undefined && (!Number.isInteger(obj.metaDiaria) || obj.metaDiaria < 1))
+    || (obj.novosPorDia !== undefined && !inteiroNaoNegativo(obj.novosPorDia))) {
+    return { ok: false, erro: 'Meta diária inválida no backup.' };
   }
   return {
     ok: true,

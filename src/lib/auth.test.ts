@@ -1,149 +1,130 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from "vitest";
 import {
-  cadastrarConta, chaveDadosDoUsuario, derivarHash, entrarNaConta,
-  sairDaConta, temContas, usuarioDaSessao, validarCadastro,
-  type Armazenamento,
-} from './auth';
+  buscarDados, cadastrarConta, chaveDadosDoUsuario, coletarDadosLegados,
+  entrarNaConta, sairDaConta, salvarDadosRemotos, usuarioDaSessao,
+  validarCadastro, type Armazenamento,
+} from "./auth";
 
-// localStorage de mentirinha, em memória — cada teste começa do zero.
-function storageFake(): Armazenamento & { mapa: Map<string, string> } {
-  const mapa = new Map<string, string>();
-  return {
-    mapa,
-    getItem: (chave) => mapa.get(chave) ?? null,
-    setItem: (chave, valor) => { mapa.set(chave, valor); },
-    removeItem: (chave) => { mapa.delete(chave); },
-  };
+// API de mentirinha fiel: o fetch do cliente cai direto no núcleo do
+// banco (mesmo código da Vercel) com backend em memória e jar de
+// cookie — dá pra simular cold start e troca de aparelho.
+import { CONFIG_BANCO, criarBanco, type BackendBanco, type EstadoBanco } from "../../api/banco";
+
+class BackendMemoria implements BackendBanco {
+  nome = "memoria";
+  persistente = true;
+  documento: string | null = null;
+  seq = 0;
+  async carregar() {
+    return this.documento === null
+      ? null
+      : { estado: JSON.parse(this.documento) as EstadoBanco, etag: `etag-${this.seq}` };
+  }
+  async salvar(estado: EstadoBanco) {
+    this.documento = JSON.stringify(estado);
+    this.seq++;
+  }
 }
 
-const ANA = { nome: 'Ana Exemplo', email: 'ana@exemplo.com', senha: 'senha-da-ana', confirmacao: 'senha-da-ana' };
-const BIA = { nome: 'Bia Exemplo', email: 'bia@exemplo.com', senha: 'senha-da-bia', confirmacao: 'senha-da-bia' };
+function instalarApi() {
+  const backend = new BackendMemoria();
+  const banco = criarBanco(CONFIG_BANCO, backend);
+  let cookie = "";
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const resposta = await banco.processar({
+      metodo: init?.method ?? "GET",
+      rota: String(url).replace(/^\/api\//, ""),
+      corpo: init?.body ? JSON.parse(String(init.body)) : undefined,
+      cookie: cookie || null,
+    });
+    if (resposta.setCookie) {
+      cookie = resposta.setCookie.includes("Max-Age=0") ? "" : resposta.setCookie.split(";")[0];
+    }
+    return {
+      ok: resposta.status >= 200 && resposta.status < 300,
+      status: resposta.status,
+      json: async () => resposta.corpo,
+    } as Response;
+  }) as typeof fetch;
+  return { backend, trocarAparelho: () => { cookie = ""; } };
+}
 
-describe('cadastro e login (conta local)', () => {
-  it('cria a conta, já entra logado e a sessão sobrevive à releitura', async () => {
-    const storage = storageFake();
-    expect(temContas(storage)).toBe(false);
-    const resultado = await cadastrarConta(storage, ANA);
+const ANA = { nome: "Ana Exemplo", email: "ana@exemplo.com", senha: "senha-da-ana", confirmacao: "senha-da-ana" };
+const BIA = { nome: "Bia Exemplo", email: "bia@exemplo.com", senha: "senha-da-bia", confirmacao: "senha-da-bia" };
+
+describe("cadastro e login (conta no servidor)", () => {
+  it("cria a conta, já entra logado e a sessão sobrevive à releitura", async () => {
+    instalarApi();
+    const resultado = await cadastrarConta(ANA);
     expect(resultado.ok).toBe(true);
     if (!resultado.ok) return;
-    expect(resultado.usuario.nome).toBe('Ana Exemplo');
-    expect(resultado.usuario.email).toBe('ana@exemplo.com');
-    expect(temContas(storage)).toBe(true);
-    expect(usuarioDaSessao(storage)?.id).toBe(resultado.usuario.id);
+    expect(resultado.usuario.nome).toBe("Ana Exemplo");
+    expect((await usuarioDaSessao())?.email).toBe("ana@exemplo.com");
   });
 
-  it('nunca guarda a senha em texto puro — só hash PBKDF2 com salt', async () => {
-    const storage = storageFake();
-    await cadastrarConta(storage, ANA);
-    const tudo = [...storage.mapa.values()].join('\n');
-    expect(tudo).not.toContain('senha-da-ana');
-    const usuarios = JSON.parse([...storage.mapa.entries()].find(([k]) => k.includes('usuarios'))![1]);
-    expect(usuarios[0].salt).toBeTruthy();
-    expect(usuarios[0].hash).toBeTruthy();
-    expect(usuarios[0].hash).not.toBe('senha-da-ana');
-    expect(usuarios[0].iteracoes).toBeGreaterThanOrEqual(100_000);
-    // o hash confere com a senha certa e não com outra
-    expect(await derivarHash('senha-da-ana', usuarios[0].salt, usuarios[0].iteracoes)).toBe(usuarios[0].hash);
-    expect(await derivarHash('senha-errada', usuarios[0].salt, usuarios[0].iteracoes)).not.toBe(usuarios[0].hash);
+  it("nunca guarda a senha em texto puro no banco — só hash com salt", async () => {
+    const { backend } = instalarApi();
+    await cadastrarConta(ANA);
+    await cadastrarConta({ ...BIA, senha: ANA.senha, confirmacao: ANA.senha });
+    expect(backend.documento).not.toContain(ANA.senha);
+    const estado = JSON.parse(backend.documento!) as EstadoBanco;
+    expect(estado.usuarios).toHaveLength(2);
+    // Mesma senha, contas diferentes: salt (e hash) diferentes.
+    expect(estado.usuarios[0].salt).not.toBe(estado.usuarios[1].salt);
+    expect(estado.usuarios[0].hash).not.toBe(estado.usuarios[1].hash);
   });
 
-  it('mesma senha em contas diferentes gera salt e hash diferentes', async () => {
-    const storage = storageFake();
-    await cadastrarConta(storage, { ...ANA, senha: 'mesma-senha', confirmacao: 'mesma-senha' });
-    await cadastrarConta(storage, { ...BIA, senha: 'mesma-senha', confirmacao: 'mesma-senha' });
-    const usuarios = JSON.parse([...storage.mapa.entries()].find(([k]) => k.includes('usuarios'))![1]);
-    expect(usuarios[0].salt).not.toBe(usuarios[1].salt);
-    expect(usuarios[0].hash).not.toBe(usuarios[1].hash);
+  it("recusa e-mail repetido e valida cadastro", async () => {
+    instalarApi();
+    await cadastrarConta(ANA);
+    const dup = await cadastrarConta({ ...ANA, email: "ANA@exemplo.com" });
+    expect(dup.ok).toBe(false);
+    expect(validarCadastro({ nome: "A", email: "sem-arroba", senha: "123", confirmacao: "456" }).length).toBeGreaterThanOrEqual(3);
   });
 
-  it('recusa e-mail repetido, mesmo com maiúsculas diferentes', async () => {
-    const storage = storageFake();
-    await cadastrarConta(storage, ANA);
-    const repetido = await cadastrarConta(storage, { ...ANA, email: 'ANA@exemplo.com' });
-    expect(repetido.ok).toBe(false);
-    if (!repetido.ok) expect(repetido.erros.join(' ')).toMatch(/já existe/i);
-  });
+  it("login certo entra em outro aparelho e vê os mesmos dados; errado não", async () => {
+    const { trocarAparelho } = instalarApi();
+    await cadastrarConta(ANA);
+    await salvarDadosRemotos({ segredo: "da Ana" });
+    await sairDaConta();
+    expect(await usuarioDaSessao()).toBeNull();
 
-  it('valida nome, e-mail, senha curta e confirmação divergente', () => {
-    const erros = validarCadastro({ nome: 'A', email: 'sem-arroba', senha: '123', confirmacao: '456' });
-    expect(erros.length).toBe(4);
-    expect(validarCadastro(ANA)).toEqual([]);
-  });
-
-  it('login com senha certa entra; errada ou e-mail inexistente, não', async () => {
-    const storage = storageFake();
-    await cadastrarConta(storage, ANA);
-    sairDaConta(storage);
-    expect(usuarioDaSessao(storage)).toBeNull();
-
-    const errada = await entrarNaConta(storage, 'ana@exemplo.com', 'senha-errada');
-    expect(errada.ok).toBe(false);
-    expect(usuarioDaSessao(storage)).toBeNull();
-
-    const inexistente = await entrarNaConta(storage, 'ninguem@exemplo.com', 'senha-da-ana');
-    expect(inexistente.ok).toBe(false);
-    // erro genérico idêntico nos dois casos (não revela se o e-mail existe)
-    if (!errada.ok && !inexistente.ok) expect(errada.erros).toEqual(inexistente.erros);
-
-    const certa = await entrarNaConta(storage, '  Ana@Exemplo.com ', 'senha-da-ana');
+    trocarAparelho(); // celular novo: sem cookie, login de novo
+    const errada = await entrarNaConta(ANA.email, "senha-errada");
+    const inexistente = await entrarNaConta("ninguem@exemplo.com", "senha-errada");
+    expect(errada).toEqual(inexistente);
+    const certa = await entrarNaConta(ANA.email, ANA.senha);
     expect(certa.ok).toBe(true);
-    expect(usuarioDaSessao(storage)?.email).toBe('ana@exemplo.com');
+    expect(await buscarDados()).toEqual({ segredo: "da Ana" });
   });
 
-  it('sessão expira: depois de 7 dias pede login de novo', async () => {
-    const storage = storageFake();
-    const inicio = new Date('2026-12-18T12:00:00Z');
-    await cadastrarConta(storage, ANA, inicio);
-    const seisDias = new Date(inicio.getTime() + 6 * 24 * 60 * 60 * 1000);
-    const oitoDias = new Date(inicio.getTime() + 8 * 24 * 60 * 60 * 1000);
-    expect(usuarioDaSessao(storage, seisDias)).not.toBeNull();
-    expect(usuarioDaSessao(storage, oitoDias)).toBeNull();
-    // sessão expirada é removida, não fica pendurada
-    expect(usuarioDaSessao(storage, inicio)).toBeNull();
+  it("dados de uma conta não vazam pra outra", async () => {
+    instalarApi();
+    await cadastrarConta(ANA);
+    await salvarDadosRemotos({ segredo: "da Ana" });
+    await sairDaConta();
+    await cadastrarConta(BIA);
+    expect(await buscarDados()).toBeNull();
+    await salvarDadosRemotos({ segredo: "da Bia" });
+    await sairDaConta();
+    await entrarNaConta(ANA.email, ANA.senha);
+    expect(await buscarDados()).toEqual({ segredo: "da Ana" });
   });
 
-  it('sair encerra a sessão mas não apaga a conta', async () => {
-    const storage = storageFake();
-    await cadastrarConta(storage, ANA);
-    sairDaConta(storage);
-    expect(usuarioDaSessao(storage)).toBeNull();
-    const deNovo = await entrarNaConta(storage, ANA.email, ANA.senha);
-    expect(deNovo.ok).toBe(true);
-  });
-});
-
-describe('isolamento de dados por usuário', () => {
-  it('cada conta tem sua própria chave de dados', async () => {
-    const storage = storageFake();
-    const ana = await cadastrarConta(storage, ANA);
-    const bia = await cadastrarConta(storage, BIA);
-    if (!ana.ok || !bia.ok) throw new Error('cadastro falhou');
-    const chaveAna = chaveDadosDoUsuario('dados-do-app', ana.usuario.id);
-    const chaveBia = chaveDadosDoUsuario('dados-do-app', bia.usuario.id);
-    expect(chaveAna).not.toBe(chaveBia);
-    expect(chaveAna).toContain(ana.usuario.id);
-    expect(chaveBia).toContain(bia.usuario.id);
-  });
-
-  it('o que uma conta salva a outra não enxerga (e vice-versa)', async () => {
-    const storage = storageFake();
-    const ana = await cadastrarConta(storage, ANA);
-    if (!ana.ok) throw new Error('cadastro falhou');
-    // Ana usa o app e salva os dados dela
-    storage.setItem(chaveDadosDoUsuario('dados-do-app', ana.usuario.id), '{"dono":"ana"}');
-    sairDaConta(storage);
-
-    // Bia cria conta no mesmo aparelho: a chave dela nasce vazia
-    const bia = await cadastrarConta(storage, BIA);
-    if (!bia.ok) throw new Error('cadastro falhou');
-    expect(storage.getItem(chaveDadosDoUsuario('dados-do-app', bia.usuario.id))).toBeNull();
-    storage.setItem(chaveDadosDoUsuario('dados-do-app', bia.usuario.id), '{"dono":"bia"}');
-    sairDaConta(storage);
-
-    // Ana volta: os dados dela estão intactos, sem nada da Bia
-    const volta = await entrarNaConta(storage, ANA.email, ANA.senha);
-    if (!volta.ok) throw new Error('login falhou');
-    expect(storage.getItem(chaveDadosDoUsuario('dados-do-app', volta.usuario.id))).toBe('{"dono":"ana"}');
-    expect(storage.getItem(chaveDadosDoUsuario('dados-do-app', bia.usuario.id))).toBe('{"dono":"bia"}');
+  it("migra dados legados deste aparelho e apaga as chaves antigas", () => {
+    const mapa = new Map<string, string>([
+      ["caderno-revisao:usuarios:v1", JSON.stringify([{ id: "velho1", email: "ana@exemplo.com" }, { id: "velho2", email: "bia@exemplo.com" }])],
+      ["caderno-revisao:sessao:v1", "{}"],
+      [chaveDadosDoUsuario("caderno-revisao-v1", "velho1"), '{"meus":"dados"}'],
+      [chaveDadosDoUsuario("caderno-revisao-v1", "velho2"), '{"dela":"dados"}'],
+    ]);
+    const storage: Armazenamento = {
+      getItem: (k) => mapa.get(k) ?? null,
+      setItem: (k, v) => void mapa.set(k, v),
+      removeItem: (k) => void mapa.delete(k),
+    };
+    const legado = coletarDadosLegados(storage, "caderno-revisao:usuarios:v1", "caderno-revisao:sessao:v1", "caderno-revisao-v1", "ANA@exemplo.com");
+    expect(legado).toBe('{"meus":"dados"}');
+    expect(mapa.size).toBe(0);
   });
 });

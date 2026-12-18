@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  cadastrarConta, entrarNaConta, temContas, type UsuarioPublico,
+  cadastrarConta, entrarNaConta, type UsuarioPublico,
 } from './lib/auth';
 
 // Capa do caderno: a conta é a etiqueta com o nome do dono. Cada
@@ -10,9 +10,7 @@ export default function TelaAuth({
 }: {
   onAutenticado: (usuario: UsuarioPublico) => void;
 }) {
-  const [modo, setModo] = useState<'entrar' | 'criar'>(() =>
-    temContas(localStorage) ? 'entrar' : 'criar',
-  );
+  const [modo, setModo] = useState<'entrar' | 'criar'>('entrar');
   const [nome, setNome] = useState('');
   const [email, setEmail] = useState('');
   const [senha, setSenha] = useState('');
@@ -27,8 +25,8 @@ export default function TelaAuth({
     try {
       const resultado =
         modo === 'criar'
-          ? await cadastrarConta(localStorage, { nome, email, senha, confirmacao })
-          : await entrarNaConta(localStorage, email, senha);
+          ? await cadastrarConta({ nome, email, senha, confirmacao })
+          : await entrarNaConta(email, senha);
       if (resultado.ok) onAutenticado(resultado.usuario);
       else setErros(resultado.erros);
     } catch {
@@ -102,8 +100,8 @@ export default function TelaAuth({
             </button>
           </form>
           <p className="dica">
-            Conta local, sem servidor: fica só neste navegador e a senha é
-            guardada só como hash (PBKDF2 com salt) — nada de senha em texto puro.
+            Conta no servidor: teus baralhos sincronizam entre celular e PC, e a
+            senha é guardada só como hash com salt — nada em texto puro.
           </p>
         </section>
       </div>

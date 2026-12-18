@@ -6,8 +6,9 @@ o algoritmo **SM-2** (o mesmo princípio do Anki, aqui em versão
 simplificada) decide quando cada cartão volta — amanhã, em 6 dias, em
 15, em 39…
 
-Feito em **React 19 + Vite + TypeScript**, sem backend: dados no
-`localStorage`, com backup JSON exportável/importável. A identidade é de
+Feito em **React 19 + Vite + TypeScript**, com conta e dados no
+servidor (banco em Blob privado, sincronizando entre aparelhos) e
+backup JSON exportável/importável. A identidade é de
 **caderno pautado**: papel com linhas, margem vermelha, espiral, caneta
 azul, marca-texto e adesivos de matéria.
 
@@ -83,29 +84,32 @@ rejeição de backup inválido.
 - SM-2 **simplificado**: sem lapsos graduados, sem "fuzz" de intervalo,
   sem tipos de cartão além de frente/verso — não substitui o Anki pra
   quem estuda pesado, mas o princípio é o mesmo
-- Dados só neste navegador: limpar o site apaga tudo — usa o backup
-- Sem sincronização entre aparelhos nem baralhos compartilhados
+- Sem baralhos compartilhados; backup JSON continua valendo como cópia extra
 
 ## Conta e isolamento por estudante
 
 - **Criar conta / entrar** (nome, e-mail, senha) na "etiqueta do
   caderno", na mesma identidade de caderno pautado. Sem login, o
   caderno não abre.
-- Senha **nunca em texto puro**: PBKDF2-HMAC-SHA256 via WebCrypto, salt
-  aleatório por conta, 120 mil iterações; sessão com token aleatório e
-  expiração de 7 dias; erro de login genérico.
+- Senha **nunca em texto puro**: hash scrypt com salt por conta no
+  servidor; sessão em cookie HttpOnly, 7 dias; erro de login genérico.
 - **Cada estudante vê só o próprio caderno**: baralhos, cartões e
-  histórico ficam numa chave de `localStorage` por usuário
-  (`...:u:<id>`). Conta nova começa com os baralhos de exemplo;
-  backup JSON continua valendo só pra conta logada.
-- Testes de auth/isolamento em `src/lib/auth.test.ts` (cadastro,
-  duplicado, senha errada, expiração, hash sem texto puro, isolamento).
+  histórico ficam no banco, isolados por conta e sincronizados entre
+  aparelhos. Conta nova começa com os baralhos de exemplo; dados
+  legados deste aparelho migram na primeira entrada com o mesmo e-mail.
+- Testes em `src/lib/auth.test.ts` e `src/lib/banco.test.ts`.
 
-### Limites honestos da conta local
+## Banco de dados (gratuito) e sincronização
 
-É conta **local, sem servidor**: isola contas neste navegador, não é
-autenticação de produção. Quem tem acesso ao aparelho/DevTools lê o
-`localStorage` (os dados não são criptografados; o hash protege a senha,
-não os dados), não há recuperação de senha nem sincronização entre
-aparelhos, e dados salvos antes das contas (chave antiga, sem dono) não
-são migrados. Produção de verdade pediria backend com sessões no servidor.
+Conta, sessão e dados por conta moram no servidor, num documento JSON
+em **Vercel Blob privado** (mesmo padrão do mini-SIEM/encurtador/uptime):
+senha só como hash scrypt com salt, sessão em cookie HttpOnly (no banco
+fica só o hash do token, 7 dias), escrita condicional por ETag com
+retry em conflito. É isso que sincroniza entre celular e PC — o
+`localStorage` só guarda preferência/rascunho e, na primeira entrada
+com o mesmo e-mail, os dados legados deste aparelho migram pro banco
+(as chaves antigas são apagadas). Sem `BLOB_READ_WRITE_TOKEN` (dev
+local), o banco cai pra arquivo em `/tmp` e o `GET /api/saude` avisa
+(`armazenamento`/`persistente`). Limite honesto: Blob não é Postgres —
+é um documento por projeto, ótimo pra escala de portfólio; sem
+recuperação de senha por e-mail.
