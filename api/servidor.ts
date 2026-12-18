@@ -2,7 +2,7 @@
 // vercel.json (?rota=...). Conta/login/dados moram no Blob privado
 // (api/banco.ts) — é o que sincroniza entre aparelhos.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { CONFIG_BANCO, criarBanco } from "./banco";
+import { CONFIG_BANCO, criarBanco } from "./banco.js";
 
 const banco = criarBanco(CONFIG_BANCO);
 

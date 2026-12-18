@@ -16,7 +16,7 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { get, put } from "@vercel/blob";
+import { BlobNotFoundError, BlobPreconditionFailedError, get, head, put } from "@vercel/blob";
 
 export interface ConfigBanco {
   /** Nome do app (aparece no /api/saude). */
@@ -74,10 +74,23 @@ export function backendBlob(caminhoBlob: string): BackendBanco {
     nome: "vercel-blob-privado",
     persistente: true,
     async carregar() {
+      // ETag canônico vem do head (metadado via API): o etag do
+      // download pode vir com aspas/formato de header e o ifMatch do
+      // put rejeita (412 sempre) — lição do mini-SIEM no deploy real.
+      let meta;
+      try {
+        meta = await head(caminhoBlob);
+      } catch (erro) {
+        // Nome minificado no SDK: instanceof/mensagem denunciam o 404.
+        if (erro instanceof BlobNotFoundError ||
+            (erro as Error)?.name === "BlobNotFoundError" ||
+            /does not exist/i.test((erro as Error)?.message ?? "")) return null;
+        throw erro;
+      }
       const resultado = await get(caminhoBlob, { access: "private", useCache: false });
       if (!resultado || resultado.statusCode !== 200 || !resultado.stream) return null;
       const texto = await new Response(resultado.stream as never).text();
-      return { estado: saneado(JSON.parse(texto)), etag: resultado.blob.etag };
+      return { estado: saneado(JSON.parse(texto)), etag: meta.etag };
     },
     async salvar(estado, etag) {
       try {
@@ -90,9 +103,18 @@ export function backendBlob(caminhoBlob: string): BackendBanco {
           ...(etag ? { ifMatch: etag } : {}),
         });
       } catch (erro) {
+        // O SDK minificado entrega o erro com nome trocado e sem
+        // statusCode: quem denuncia o conflito é a MENSAGEM. Sem isto,
+        // ETag velho (consistência eventual do Blob) virava 500 no
+        // login/logout em vez de retry — achado testando no ar.
         const nome = (erro as Error)?.name ?? "";
+        const mensagem = (erro as Error)?.message ?? "";
         const status = (erro as { statusCode?: number })?.statusCode;
-        if (nome === "BlobPreconditionFailedError" || status === 412) throw new ConflitoBanco();
+        if (erro instanceof BlobPreconditionFailedError ||
+            nome === "BlobPreconditionFailedError" || status === 412 ||
+            /precondition failed|etag mismatch/i.test(mensagem)) {
+          throw new ConflitoBanco();
+        }
         throw erro;
       }
     },
@@ -257,10 +279,10 @@ export function criarBanco(config: ConfigBanco, backend: BackendBanco = backendP
           extras[campo.chave] = valor;
         }
         if (erros.length) return erro(400, erros);
+        const { salt, hash } = hashSenha(senha);
         return await transacao((estado) => {
           if (estado.usuarios.some((u) => u.email === email))
             return { resposta: erro(409, ["Já existe uma conta com esse e-mail. Tenta entrar."]), gravar: false };
-          const { salt, hash } = hashSenha(senha);
           const usuario: UsuarioBanco = {
             id: randomBytes(12).toString("base64url"),
             nome, email, extras, salt, hash,
@@ -278,12 +300,18 @@ export function criarBanco(config: ConfigBanco, backend: BackendBanco = backendP
       if (pedido.rota === "auth/login" && pedido.metodo === "POST") {
         const email = typeof corpo.email === "string" ? corpo.email.trim().toLowerCase() : "";
         const senha = typeof corpo.senha === "string" ? corpo.senha : "";
+        let conferido: { id: string; ok: boolean } | null = null;
         return await transacao((estado) => {
           const usuario = estado.usuarios.find((u) => u.email === email);
           // Erro genérico + hash mesmo sem conta: não entrega se o e-mail existe.
-          const ok = usuario
-            ? senha.length <= 1024 && confereSenha(senha, usuario.salt, usuario.hash)
-            : (scryptSync(senha || "x", randomBytes(16), 64, { N: 16384, r: 8, p: 1 }), false);
+          // Cache por conta: retry de ETag não re-deriva o scrypt.
+          if (!usuario) {
+            if (!conferido) scryptSync(senha || "x", randomBytes(16), 64, { N: 16384, r: 8, p: 1 });
+            conferido = { id: "", ok: false };
+          } else if (!conferido || conferido.id !== usuario.id) {
+            conferido = { id: usuario.id, ok: senha.length <= 1024 && confereSenha(senha, usuario.salt, usuario.hash) };
+          }
+          const ok = conferido.ok;
           if (!usuario || !ok) return { resposta: erro(401, ["E-mail ou senha não conferem."]), gravar: false };
           const token = abrirSessao(estado, usuario.id);
           return {
@@ -331,7 +359,8 @@ export function criarBanco(config: ConfigBanco, backend: BackendBanco = backendP
 
       return erro(404, ["Rota não encontrada."]);
     } catch (e) {
-      console.error("Falha no banco (Blob):", e);
+      const detalhe = e as { name?: string; message?: string; statusCode?: number };
+      console.error("Falha no banco (Blob):", detalhe?.name, detalhe?.statusCode, detalhe?.message);
       return erro(500, ["Falha ao acessar o banco. Tenta de novo, mano."]);
     }
   }
